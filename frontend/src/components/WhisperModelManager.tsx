@@ -34,6 +34,9 @@ export function ModelManager({
   const [initialized, setInitialized] = useState(false);
   const [downloadingModels, setDownloadingModels] = useState<Set<string>>(new Set());
   const [hasUserSelection, setHasUserSelection] = useState(false);
+  const [customRepoId, setCustomRepoId] = useState('');
+  const [isSearchingCustom, setIsSearchingCustom] = useState(false);
+  const [customModelFiles, setCustomModelFiles] = useState<string[]>([]);
 
   // Refs for stable callbacks
   const onModelSelectRef = useRef(onModelSelect);
@@ -373,6 +376,81 @@ export function ModelManager({
     }
   };
 
+  const startCustomDownload = (repoId: string, fileName: string) => {
+    updateDownloadingModels(prev => new Set(prev).add(repoId));
+    setCustomModelFiles([]);
+    setCustomRepoId('');
+    
+    // Start download without awaiting its completion to unblock UI
+    WhisperAPI.downloadCustomModel(repoId, fileName).then(async () => {
+      updateDownloadingModels(prev => {
+        const newSet = new Set(prev);
+        newSet.delete(repoId);
+        return newSet;
+      });
+      const modelList = await WhisperAPI.getAvailableModels();
+      setModels(modelList);
+      toast.success(`${repoId} downloaded successfully`);
+    }).catch(async err => {
+      console.error('Failed to download custom model:', err);
+      updateDownloadingModels(prev => {
+        const newSet = new Set(prev);
+        newSet.delete(repoId);
+        return newSet;
+      });
+      toast.error('Download failed', {
+        description: err instanceof Error ? err.message : 'Unknown error',
+        duration: 5000
+      });
+      const modelList = await WhisperAPI.getAvailableModels();
+      setModels(modelList);
+    });
+
+    // Wait a brief moment for backend to initialize download state, then fetch models
+    setTimeout(async () => {
+      const modelList = await WhisperAPI.getAvailableModels();
+      setModels(modelList);
+    }, 500);
+  };
+
+  const handleDownloadCustomModel = async (fileName?: string) => {
+    if (!customRepoId.trim()) return;
+    const repoId = customRepoId.trim();
+    
+    try {
+      setIsSearchingCustom(true);
+      
+      if (fileName) {
+        startCustomDownload(repoId, fileName);
+        toast.success(`Started downloading ${repoId}`, { duration: 3000 });
+      } else {
+        // First fetch the files
+        const files = await WhisperAPI.getCustomModelFiles(repoId);
+        
+        if (files.length === 0) {
+          toast.error('No compatible models found', {
+            description: 'This repository does not contain .gguf or .bin files.',
+            duration: 5000
+          });
+        } else if (files.length === 1) {
+          startCustomDownload(repoId, files[0]);
+          toast.success(`Started downloading ${repoId}`, { duration: 3000 });
+        } else {
+          // Show file selection
+          setCustomModelFiles(files);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to import custom model:', err);
+      toast.error('Failed to import custom model', {
+        description: err instanceof Error ? err.message : 'Unknown error',
+        duration: 5000
+      });
+    } finally {
+      setIsSearchingCustom(false);
+    }
+  };
+
   const getDisplayName = (modelName: string): string => {
     const modelNameMapping: { [key: string]: string } = {
       "small": "Small",
@@ -451,7 +529,7 @@ export function ModelManager({
             </AccordionTrigger>
             <AccordionContent>
               <div className="space-y-3 pt-4">
-                {advancedModels.map((model) => (
+                {advancedModels.filter(m => m.accuracy !== 'Custom').map((model) => (
                   <ModelCard
                     key={model.name}
                     model={model}
@@ -474,6 +552,78 @@ export function ModelManager({
           </AccordionItem>
         </Accordion>
       )}
+
+      {/* Custom Models */}
+      <Accordion type="single" collapsible className="w-full">
+        <AccordionItem value="custom-models">
+          <AccordionTrigger>
+            <span className='text-lg'>Custom Models</span>
+          </AccordionTrigger>
+          <AccordionContent>
+            <div className="space-y-4 pt-4">
+              <div className="bg-gray-50 border border-gray-200 rounded-lg p-4">
+                <h4 className="text-sm font-medium text-gray-900 mb-1">Import from HuggingFace</h4>
+                <p className="text-xs text-gray-500 mb-3">Paste a HuggingFace Repository ID to download a compatible `.gguf` or `.bin` model file. Example: <code className="bg-gray-100 px-1 py-0.5 rounded text-gray-700">ivrit-ai/whisper-large-v3-ggml</code></p>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={customRepoId}
+                    onChange={(e) => setCustomRepoId(e.target.value)}
+                    placeholder="organization/model-name"
+                    className="flex-1 px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    disabled={isSearchingCustom}
+                  />
+                  <button
+                    onClick={() => handleDownloadCustomModel()}
+                    disabled={!customRepoId.trim() || isSearchingCustom}
+                    className="bg-blue-600 text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                  >
+                    {isSearchingCustom ? 'Searching...' : 'Find Model'}
+                  </button>
+                </div>
+                
+                {customModelFiles.length > 0 && (
+                  <div className="mt-4 pt-4 border-t border-gray-200">
+                    <h5 className="text-sm font-medium text-gray-900 mb-2">Select a file to download:</h5>
+                    <div className="space-y-2">
+                      {customModelFiles.map(file => (
+                        <div key={file} className="flex items-center justify-between bg-white border border-gray-200 p-2 rounded-md">
+                          <span className="text-xs text-gray-700 font-mono truncate mr-2" title={file}>{file}</span>
+                          <button
+                            onClick={() => handleDownloadCustomModel(file)}
+                            className="bg-blue-100 text-blue-700 hover:bg-blue-200 px-3 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap"
+                          >
+                            Download
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {advancedModels.filter(m => m.accuracy === 'Custom').map((model) => (
+                <ModelCard
+                  key={model.name}
+                  model={model}
+                  isSelected={selectedModel === model.name}
+                  isRecommended={false}
+                  onSelect={() => {
+                    if (model.status === 'Available') {
+                      selectModel(model.name);
+                    }
+                  }}
+                  onDownload={() => downloadModel(model.name)}
+                  onCancel={() => cancelDownload(model.name)}
+                  onDelete={() => deleteModel(model.name)}
+                  isDownloading={downloadingModels.has(model.name)}
+                  displayName={getDisplayName(model.name)}
+                />
+              ))}
+            </div>
+          </AccordionContent>
+        </AccordionItem>
+      </Accordion>
 
       {/* Helper text */}
       {selectedModel && (

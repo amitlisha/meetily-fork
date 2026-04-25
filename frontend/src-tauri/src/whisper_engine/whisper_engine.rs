@@ -245,6 +245,49 @@ impl WhisperEngine {
             
             models.push(model_info);
         }
+
+        // Custom models discovery (scan for .gguf and .bin files not in catalog)
+        let mut catalog_files = HashSet::new();
+        for &(_, filename, _, _, _, _) in model_configs {
+            catalog_files.insert(filename.to_string());
+        }
+
+        if let Ok(mut entries) = tokio::fs::read_dir(models_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if path.is_file() {
+                    let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    if !catalog_files.contains(&file_name) && (file_name.ends_with(".bin") || file_name.ends_with(".gguf")) {
+                        if let Ok(metadata) = entry.metadata().await {
+                            let size_mb = (metadata.len() / (1024 * 1024)) as u32;
+                            if size_mb > 1 {
+                                let status = match self.validate_model_file(&path).await {
+                                    Ok(_) => ModelStatus::Available,
+                                    Err(_) => ModelStatus::Corrupted { file_size: metadata.len(), expected_min_size: 0 }
+                                };
+                                
+                                // Recover repo ID from filename if it contains '__'
+                                let display_name = if file_name.contains("__") {
+                                    file_name.split("__").next().unwrap_or(&file_name).replace("_", "/")
+                                } else {
+                                    file_name.clone()
+                                };
+
+                                models.push(ModelInfo {
+                                    name: display_name,
+                                    path,
+                                    size_mb,
+                                    accuracy: "Custom".to_string(),
+                                    speed: "Custom".to_string(),
+                                    status,
+                                    description: "Custom imported model".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         
         // Update internal cache
         let mut available_models = self.available_models.write().await;
@@ -1130,6 +1173,188 @@ impl WhisperEngine {
             } else {
                 log::info!("Cleaned up cancelled download file: {}", file_path.display());
             }
+        }
+
+        Ok(())
+    }
+
+    pub async fn get_custom_model_files(&self, repo_id: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct HFFile {
+            #[serde(rename = "type")]
+            file_type: String,
+            path: String,
+        }
+
+        let api_url = format!("https://huggingface.co/api/models/{}/tree/main", repo_id);
+        let client = Client::new();
+        let response = client.get(&api_url).send().await
+            .map_err(|e| anyhow!("Failed to fetch repository files: {}", e))?;
+
+        if !response.status().is_success() {
+            return Err(anyhow!("Repository not found or API error: {}", response.status()));
+        }
+
+        let files: Vec<HFFile> = response.json().await
+            .map_err(|e| anyhow!("Failed to parse API response: {}", e))?;
+
+        let compatible_files: Vec<String> = files.into_iter()
+            .filter(|f| f.file_type == "file" && (f.path.ends_with(".gguf") || f.path.ends_with(".bin")))
+            .map(|f| f.path)
+            .collect();
+
+        Ok(compatible_files)
+    }
+
+    pub async fn download_custom_model(&self, repo_id: &str, file_name: &str, progress_callback: Option<Box<dyn Fn(u8) + Send>>) -> Result<()> {
+        log::info!("Starting download for custom model: {} from {}", file_name, repo_id);
+
+        let display_name = repo_id.to_string();
+
+        {
+            let active = self.active_downloads.read().await;
+            if active.contains(&display_name) {
+                log::warn!("Download already in progress for model: {}", display_name);
+                return Err(anyhow!("Download already in progress for model: {}", display_name));
+            }
+        }
+
+        {
+            let mut active = self.active_downloads.write().await;
+            active.insert(display_name.clone());
+        }
+
+        {
+            let mut cancel_flag = self.cancel_download_flag.write().await;
+            *cancel_flag = None;
+        }
+
+        let model_url = format!("https://huggingface.co/{}/resolve/main/{}", repo_id, file_name);
+        log::info!("Model URL for custom download: {}", model_url);
+        
+        // Generate a safe local filename incorporating the repo ID so we can identify it later
+        // Replace '/' with '_' in repo_id, and append '__' before the file name
+        let safe_repo_id = repo_id.replace("/", "_");
+        let local_filename = format!("{}__{}", safe_repo_id, file_name);
+        let file_path = self.models_dir.join(&local_filename);
+        
+        log::info!("Downloading to file path: {}", file_path.display());
+        
+        if !self.models_dir.exists() {
+            fs::create_dir_all(&self.models_dir).await
+                .map_err(|e| anyhow!("Failed to create models directory: {}", e))?;
+        }
+        
+        {
+            let mut models = self.available_models.write().await;
+            // Add a placeholder to available_models so the UI shows it as downloading
+            models.insert(display_name.clone(), ModelInfo {
+                name: display_name.clone(),
+                path: file_path.clone(),
+                size_mb: 0,
+                accuracy: "Custom".to_string(),
+                speed: "Custom".to_string(),
+                status: ModelStatus::Downloading { progress: 0 },
+                description: "Custom imported model".to_string(),
+            });
+        }
+        
+        let client = Client::new();
+        let response = match client.get(&model_url).send().await {
+            Ok(res) => res,
+            Err(e) => {
+                let mut active = self.active_downloads.write().await;
+                active.remove(&display_name);
+                return Err(anyhow!("Failed to start download: {}", e));
+            }
+        };
+        
+        if !response.status().is_success() {
+            let mut active = self.active_downloads.write().await;
+            active.remove(&display_name);
+            return Err(anyhow!("Download failed with status: {}", response.status()));
+        }
+        
+        let total_size = response.content_length().unwrap_or(0);
+        let mut file = fs::File::create(&file_path).await
+            .map_err(|e| anyhow!("Failed to create file: {}", e))?;
+        
+        use futures_util::StreamExt;
+        let mut stream = response.bytes_stream();
+        let mut downloaded = 0u64;
+        let mut last_progress_report = 0u8;
+        let mut last_report_time = std::time::Instant::now();
+
+        if let Some(ref callback) = progress_callback {
+            callback(0);
+        }
+
+        while let Some(chunk_result) = stream.next().await {
+            {
+                let cancel_flag = self.cancel_download_flag.read().await;
+                if cancel_flag.as_ref() == Some(&display_name) {
+                    log::info!("Download cancelled for {}", display_name);
+                    let mut active = self.active_downloads.write().await;
+                    active.remove(&display_name);
+                    return Err(anyhow!("Download cancelled by user"));
+                }
+            }
+
+            let chunk = chunk_result.map_err(|e| anyhow!("Failed to read chunk: {}", e))?;
+            file.write_all(&chunk).await.map_err(|e| anyhow!("Failed to write chunk to file: {}", e))?;
+            downloaded += chunk.len() as u64;
+
+            let progress = if total_size > 0 {
+                ((downloaded as f64 / total_size as f64) * 100.0) as u8
+            } else {
+                0
+            };
+
+            let time_since_last_report = last_report_time.elapsed().as_secs();
+            if progress >= last_progress_report + 1 || progress == 100 || time_since_last_report >= 2 {
+                {
+                    let mut models = self.available_models.write().await;
+                    if let Some(model_info) = models.get_mut(&display_name) {
+                        model_info.status = ModelStatus::Downloading { progress };
+                        if total_size > 0 {
+                            model_info.size_mb = (total_size / (1024 * 1024)) as u32;
+                        }
+                    }
+                }
+
+                if let Some(ref callback) = progress_callback {
+                    callback(progress);
+                }
+
+                last_progress_report = progress;
+                last_report_time = std::time::Instant::now();
+            }
+        }
+
+        {
+            let mut models = self.available_models.write().await;
+            if let Some(model_info) = models.get_mut(&display_name) {
+                model_info.status = ModelStatus::Downloading { progress: 100 };
+            }
+        }
+        
+        if let Some(ref callback) = progress_callback {
+            callback(100);
+        }
+        
+        file.flush().await.map_err(|e| anyhow!("Failed to flush file: {}", e))?;
+        
+        {
+            let mut models = self.available_models.write().await;
+            if let Some(model_info) = models.get_mut(&display_name) {
+                model_info.status = ModelStatus::Available;
+                model_info.size_mb = (downloaded / (1024 * 1024)) as u32;
+            }
+        }
+
+        {
+            let mut active = self.active_downloads.write().await;
+            active.remove(&display_name);
         }
 
         Ok(())

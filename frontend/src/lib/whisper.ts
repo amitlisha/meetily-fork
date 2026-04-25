@@ -9,8 +9,8 @@ export interface ModelInfo {
   description?: string;
 }
 
-export type ModelAccuracy = 'High' | 'Good' | 'Decent';
-export type ProcessingSpeed = 'Slow' | 'Medium' | 'Fast' | 'Very Fast';
+export type ModelAccuracy = 'High' | 'Good' | 'Decent' | 'Custom';
+export type ProcessingSpeed = 'Slow' | 'Medium' | 'Fast' | 'Very Fast' | 'Custom';
 
 export type ModelStatus =
   | 'Available'
@@ -194,6 +194,10 @@ export function getModelTagline(modelName: string, speed: ProcessingSpeed, accur
   const isQuantized = isQuantizedModel(modelName);
   const baseName = getModelBaseName(modelName);
 
+  if (accuracy === 'Custom' || speed === 'Custom') {
+    return 'Custom HuggingFace Model';
+  }
+
   // Speed prefix
   let speedText = '';
   switch (speed) {
@@ -310,6 +314,14 @@ export class WhisperAPI {
 
   static async downloadModel(modelName: string): Promise<void> {
     await invoke('whisper_download_model', { modelName });
+  }
+
+  static async getCustomModelFiles(repoId: string): Promise<string[]> {
+    return await invoke('whisper_get_custom_model_files', { repoId });
+  }
+
+  static async downloadCustomModel(repoId: string, fileName: string): Promise<void> {
+    await invoke('whisper_download_custom_model', { repoId, fileName });
   }
 
   static async cancelDownload(modelName: string): Promise<void> {
