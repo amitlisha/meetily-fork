@@ -559,3 +559,48 @@ pub async fn open_models_folder() -> Result<(), String> {
     log::info!("Opened models folder: {}", folder_path);
     Ok(())
 }
+
+#[command]
+pub async fn whisper_get_custom_model_files(repo_id: String) -> Result<Vec<String>, String> {
+    let engine = {
+        let guard = WHISPER_ENGINE.lock().unwrap();
+        guard.as_ref().cloned()
+    };
+
+    if let Some(engine) = engine {
+        engine
+            .get_custom_model_files(&repo_id)
+            .await
+            .map_err(|e| format!("Failed to get custom model files: {}", e))
+    } else {
+        Err("Whisper engine not initialized".to_string())
+    }
+}
+
+#[command]
+pub async fn whisper_download_custom_model(app_handle: AppHandle, repo_id: String, file_name: String) -> Result<(), String> {
+    let engine = {
+        let guard = WHISPER_ENGINE.lock().unwrap();
+        guard.as_ref().cloned()
+    };
+
+    if let Some(engine) = engine {
+        let display_name = repo_id.clone();
+        
+        let callback = Box::new(move |progress: u8| {
+            if let Err(e) = app_handle.emit("model-download-progress", serde_json::json!({
+                "modelName": display_name.clone(),
+                "progress": progress,
+            })) {
+                log::error!("Failed to emit progress event: {}", e);
+            }
+        });
+
+        engine
+            .download_custom_model(&repo_id, &file_name, Some(callback))
+            .await
+            .map_err(|e| format!("Failed to download custom model: {}", e))
+    } else {
+        Err("Whisper engine not initialized".to_string())
+    }
+}
