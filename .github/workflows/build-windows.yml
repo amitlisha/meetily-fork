@@ -505,6 +505,8 @@ jobs:
         with:
           workspaces: ". -> target"
           key: windows-x64-vulkan-v2
+          # Save even when a later step fails, so retries don't recompile everything
+          cache-on-failure: true
 
       - name: Install Vulkan SDK
         uses: humbletim/install-vulkan-sdk@v1.2
