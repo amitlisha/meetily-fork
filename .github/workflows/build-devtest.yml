@@ -381,6 +381,9 @@ jobs:
         if: github.event.inputs.sign-build == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
+          # Windows loads Microsoft's ONNX Runtime (build/onnxruntime.rs) via ort load-dynamic;
+          # skip ort-sys's pyke download, whose DLL-copy step crashes on fresh Windows builds.
+          ORT_SKIP_DOWNLOAD: ${{ runner.os == 'Windows' && '1' || '0' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # macOS platform code signing
           APPLE_ID: ${{ contains(matrix.platform, 'macos') && secrets.APPLE_ID || '' }}
@@ -407,6 +410,9 @@ jobs:
         if: github.event.inputs.sign-build != 'true'
         uses: tauri-apps/tauri-action@v0
         env:
+          # Windows loads Microsoft's ONNX Runtime (build/onnxruntime.rs) via ort load-dynamic;
+          # skip ort-sys's pyke download, whose DLL-copy step crashes on fresh Windows builds.
+          ORT_SKIP_DOWNLOAD: ${{ runner.os == 'Windows' && '1' || '0' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Tauri updater signing (ALWAYS enabled for .sig files)
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

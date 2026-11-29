@@ -677,6 +677,9 @@ jobs:
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
+          # Windows loads Microsoft's ONNX Runtime (build/onnxruntime.rs) via ort load-dynamic;
+          # skip ort-sys's pyke download, whose DLL-copy step crashes on fresh Windows builds.
+          ORT_SKIP_DOWNLOAD: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Tauri updater signing (ALWAYS enabled for .sig files)
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
